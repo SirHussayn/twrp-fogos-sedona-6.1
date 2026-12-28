@@ -1,0 +1,380 @@
+name: Build YARP 16.0 Fixed (fogos Linux 6.1 vendor_boot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_sedona_prebuilts:
+        description: "Update DTB & recovery kernel modules from latest Motorola-Sedona61 6.1 kernel repo"
+        required: true
+        default: true
+        type: boolean
+      lunch_variant:
+        description: "Lunch build variant"
+        required: true
+        default: "eng"
+        type: choice
+        options:
+          - eng
+          - userdebug
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check initial resources
+        run: |
+          nproc
+          free -h
+          df -h
+
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_packages: "google-cloud-cli azure-cli powershell"
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/local/julia* /usr/local/lib/node_modules"
+
+      - name: Setup swap and check disk
+        run: |
+          swapon --show || true
+          sudo fallocate -l 8G /swapfile_yarp || sudo dd if=/dev/zero of=/swapfile_yarp bs=1M count=8192 status=progress
+          sudo chmod 600 /swapfile_yarp
+          sudo mkswap /swapfile_yarp
+          sudo swapon /swapfile_yarp
+          free -h
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            git git-lfs curl wget zip unzip tar xz-utils zstd cpio rsync \
+            build-essential bc bison flex gperf device-tree-compiler \
+            libssl-dev libelf-dev libncurses-dev zlib1g-dev \
+            libxml2-utils xsltproc squashfs-tools lz4 \
+            python3 python-is-python3 ccache
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+rx /usr/local/bin/repo
+          git config --global user.name "SirHussayn"
+          git config --global user.email "sirhussayn@users.noreply.github.com"
+          git config --global color.ui false
+          git lfs install
+
+      - name: Init YARP 16.0 manifest & add moto-fogos device tree
+        run: |
+          mkdir -p "$HOME/yarp"
+          cd "$HOME/yarp"
+          repo init --depth=1 -u https://github.com/TWRP-Test/platform_manifest_twrp_aosp.git -b twrp-16.0
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/fogos.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <project path="device/motorola/fogos" name="moto-fogos/android_device_motorola_fogos-twrp" remote="github" revision="twrp-16.0" clone-depth="1" />
+          </manifest>
+          EOF
+
+      - name: Sync YARP 16.0 sources
+        run: |
+          cd "$HOME/yarp"
+          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --fail-fast
+          echo "=== CLEAN UNUSED SYNCED BLOAT ==="
+          rm -rf cts kernel/prebuilts prebuilts/bazel/darwin-x86_64 prebuilts/abi-dumps device/google/cuttlefish*
+          df -h
+
+      - name: Apply verified USB OTG, decryption, touch firmware & USB gadget fixes
+        run: |
+          cd "$HOME/yarp"
+          python3 - <<'PY'
+          import os
+
+          dev = "device/motorola/fogos"
+
+          def replace_exact(path, old, new, label):
+              txt = open(path, "r").read()
+              assert old in txt, f"Patch target missing for {label} in {path}"
+              txt = txt.replace(old, new, 1)
+              open(path, "w").write(txt)
+              print(f"PATCHED [{label}]: {path}")
+
+          # 1. BoardConfig.mk: clean TW_OVERRIDE_SYSTEM_PROPS (no empty leading/trailing ';'),
+          #    search system/build.prop in addition to build.prop (OneUI/SAR ROMs), and enable NTFS-3G.
+          bc = os.path.join(dev, "BoardConfig.mk")
+          replace_exact(
+              bc,
+              "TW_OVERRIDE_SYSTEM_PROPS := ;ro.build.version.release;ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch;",
+              "TW_OVERRIDE_SYSTEM_PROPS := ro.build.version.release;ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch\nTW_SYSTEM_BUILD_PROP_ADDITIONAL_PATHS := system/build.prop",
+              "TW_OVERRIDE_SYSTEM_PROPS + TW_SYSTEM_BUILD_PROP_ADDITIONAL_PATHS",
+          )
+          replace_exact(
+              bc,
+              "TW_NO_EXFAT_FUSE := true",
+              "TW_NO_EXFAT_FUSE := true\nTW_INCLUDE_NTFS_3G := true",
+              "TW_INCLUDE_NTFS_3G",
+          )
+
+          # 2. recovery.fstab: match Motorola-Sedona61 fstab.qcom USB OTG sysfs path
+          rf = os.path.join(dev, "recovery.fstab")
+          replace_exact(
+              rf,
+              "/devices/platform/soc/4e00000.ssusb*",
+              "/devices/platform/soc/*.ssusb/*.dwc3/xhci-hcd.*.auto*",
+              "recovery.fstab USB OTG path",
+          )
+
+          # 3. twrp.flags: add explicit /usb_otg entry for UFS SM6375 (sda-sdf are UFS, USB is sdg1/sdg)
+          tf = os.path.join(dev, "recovery/root/system/etc/twrp.flags")
+          replace_exact(
+              tf,
+              '/external_sd            auto              /dev/block/mmcblk1p1                          /dev/block/mmcblk1    flags=storage;wipeingui;removable',
+              '/external_sd            auto              /dev/block/mmcblk1p1                          /dev/block/mmcblk1    flags=display="MicroSD";storage;wipeingui;removable\n'
+              '/usb_otg                auto              /dev/block/sdg1                               /dev/block/sdg        flags=display="USB-OTG";storage;wipeingui;removable;fsflags="utf8"',
+              "twrp.flags /usb_otg",
+          )
+
+          # 4. device.mk: bundle FocalTech + Goodix touch firmware blobs alongside Ilitek + Chipone
+          dm = os.path.join(dev, "device.mk")
+          old_fw = (
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/ILITEK_FW:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/ILITEK_FW \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/chipone_firmware.bin:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/chipone_firmware.bin"
+          )
+          new_fw = (
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/ILITEK_FW:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/ILITEK_FW \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/chipone_firmware.bin:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/chipone_firmware.bin \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/focaltech-csot-ft3681-22-0000-fogos.bin:$(TARGET_COPY_OUT_VENDOR_RAMDISK)/lib/firmware/focaltech-csot-ft3681-22-0000-fogos.bin \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin:$(TARGET_COPY_OUT_VENDOR_RAMDISK)/lib/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/tm_goodix_cfg_group.bin:$(TARGET_COPY_OUT_VENDOR_RAMDISK)/lib/firmware/tm_goodix_cfg_group.bin \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/focaltech-csot-ft3681-22-0000-fogos.bin:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/focaltech-csot-ft3681-22-0000-fogos.bin \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin \\\n"
+              "    $(LOCAL_PATH)/recovery/root/vendor/firmware/tm_goodix_cfg_group.bin:$(TARGET_COPY_OUT_RECOVERY)/root/lib/firmware/tm_goodix_cfg_group.bin"
+          )
+          replace_exact(dm, old_fw, new_fw, "device.mk all touch firmware")
+
+          # 5. init.recovery.qcom.rc: copy FocalTech/Goodix firmware to tmpfs & harden QSEECom/RPMB/modem waits
+          rc = os.path.join(dev, "recovery/root/init.recovery.qcom.rc")
+          replace_exact(
+              rc,
+              "    chmod 0644 /vendor/firmware/ILITEK_FW",
+              "    chmod 0644 /vendor/firmware/ILITEK_FW\n"
+              "    copy /lib/firmware/focaltech-csot-ft3681-22-0000-fogos.bin /vendor/firmware/focaltech-csot-ft3681-22-0000-fogos.bin\n"
+              "    copy /lib/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin /vendor/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin\n"
+              "    copy /lib/firmware/tm_goodix_cfg_group.bin /vendor/firmware/tm_goodix_cfg_group.bin\n"
+              "    chmod 0644 /vendor/firmware/focaltech-csot-ft3681-22-0000-fogos.bin\n"
+              "    chmod 0644 /vendor/firmware/goodix-tm-gt9916S-23051702-646483c4-fogos.bin\n"
+              "    chmod 0644 /vendor/firmware/tm_goodix_cfg_group.bin",
+              "init.recovery.qcom.rc extra touch firmware",
+          )
+          replace_exact(
+              rc,
+              "    mount ext4 /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} /vendor/firmware_mnt ro nosuid nodev context=u:object_r:firmware_file:s0",
+              "    wait /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} 10\n"
+              "    mount ext4 /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} /vendor/firmware_mnt ro nosuid nodev context=u:object_r:firmware_file:s0",
+              "init.recovery.qcom.rc wait modem",
+          )
+          replace_exact(
+              rc,
+              "    mount ext4 /dev/block/bootdevice/by-name/persist /mnt/vendor/persist ro noatime nosuid nodev",
+              "    wait /dev/block/bootdevice/by-name/persist 10\n"
+              "    mount ext4 /dev/block/bootdevice/by-name/persist /mnt/vendor/persist ro noatime nosuid nodev",
+              "init.recovery.qcom.rc wait persist",
+          )
+          replace_exact(
+              rc,
+              "    wait /dev/0:0:0:49476 5\n    chmod 0660 /dev/0:0:0:49476\n    chown system system /dev/0:0:0:49476\n    chmod 0660 /dev/sg1",
+              "    wait /dev/0:0:0:49476 10\n    chmod 0660 /dev/0:0:0:49476\n    chown system system /dev/0:0:0:49476\n    wait /dev/sg1 5\n    chmod 0660 /dev/sg1",
+              "init.recovery.qcom.rc wait RPMB/sg1",
+          )
+          replace_exact(
+              rc,
+              "    wait /dev/qseecom 5\n    chmod 0666 /dev/qseecom\n    chown system drmrpc /dev/qseecom\n    chmod 0666 /dev/dma_heap/qcom,qseecom",
+              "    wait /dev/qseecom 10\n    chmod 0666 /dev/qseecom\n    chown system drmrpc /dev/qseecom\n    wait /dev/dma_heap/qcom,qseecom 5\n    chmod 0666 /dev/dma_heap/qcom,qseecom\n    wait /dev/dma_heap/qcom,qseecom-ta 5",
+              "init.recovery.qcom.rc wait qseecom/dma_heap",
+          )
+
+          # 6. init.recovery.usb.rc: cleanly unbind UDC and f1 when switching to sys.usb.config=none
+          urc = os.path.join(dev, "recovery/root/init.recovery.usb.rc")
+          replace_exact(
+              urc,
+              "on property:sys.usb.config=none && property:sys.usb.configfs=1\n    setprop sys.usb.ffs.mtp.ready 0",
+              'on property:sys.usb.config=none && property:sys.usb.configfs=1\n    write /config/usb_gadget/g1/UDC "none"\n    rm /config/usb_gadget/g1/configs/b.1/f1\n    setprop sys.usb.ffs.mtp.ready 0',
+              "init.recovery.usb.rc clean reset on none",
+          )
+
+          print("ALL_YARP_FOGOS_PATCHES_APPLIED_OK")
+          PY
+
+      - name: Sync latest Motorola-Sedona61 6.1 DTB and verify recovery modules
+        if: ${{ inputs.sync_sedona_prebuilts }}
+        run: |
+          cd "$HOME/yarp"
+          echo "==> Fetching latest Motorola-Sedona61 6.1 kernel prebuilts (DTB + modules check)..."
+          git clone --depth=1 --branch lineage-24.0 --filter=blob:none --no-checkout \
+            https://github.com/Motorola-Sedona61/android_device_motorola_fogos-kernel.git /tmp/sedona-kernel
+          git -C /tmp/sedona-kernel sparse-checkout init --cone
+          git -C /tmp/sedona-kernel sparse-checkout set 6.1/dtb 6.1/modules
+          git -C /tmp/sedona-kernel checkout
+
+          DEV="device/motorola/fogos"
+          sha256sum "$DEV/prebuilt/dtb/blair-moto-fogos-base.dtb" /tmp/sedona-kernel/6.1/dtb/blair-moto-fogos-base.dtb
+          cp -f /tmp/sedona-kernel/6.1/dtb/blair-moto-fogos-base.dtb "$DEV/prebuilt/dtb/blair-moto-fogos-base.dtb"
+
+          updated=0
+          while IFS= read -r mod; do
+            mod="${mod%$'\r'}"
+            [ -z "$mod" ] && continue
+            src="/tmp/sedona-kernel/6.1/modules/$mod"
+            dst="$DEV/prebuilt/modules/$mod"
+            if [ -f "$src" ]; then
+              if [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then
+                echo "  UPDATED: $mod"
+                cp -f "$src" "$dst"
+                updated=$((updated + 1))
+              fi
+            else
+              echo "  WARNING: $mod not found in Sedona61 6.1/modules/"
+            fi
+          done < "$DEV/prebuilt/modules.load.recovery"
+          echo "Total recovery modules updated: $updated"
+          rm -rf /tmp/sedona-kernel
+
+      - name: Build fixed YARP 16.0 vendor_boot.img
+        run: |
+          cd "$HOME/yarp"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          export USE_CCACHE=0
+          export _JAVA_OPTIONS="-Xmx4g"
+          export NINJA_STATUS="[%f/%t %p %e] "
+          echo "=== PRE-BUILD RESOURCES ==="
+          free -h
+          df -h
+          (while true; do
+            sleep 120
+            echo "=== HEARTBEAT $(date -u +%H:%M:%S) ==="
+            free -h | head -n 3
+            df -h / | tail -n 1
+          done) &
+          HB_PID=$!
+          trap "kill $HB_PID 2>/dev/null || true" EXIT
+
+          source build/envsetup.sh
+          lunch "twrp_fogos-bp2a-${{ inputs.lunch_variant }}"
+          ionice -c 3 -p $$ || true
+          renice -n 10 -p $$ || true
+          set -o pipefail
+          m -j2 adbd vendorbootimage 2>&1 | tee /tmp/yarp_build.log
+          kill $HB_PID 2>/dev/null || true
+          echo "=== POST-BUILD RESOURCES ==="
+          free -h
+          df -h
+
+      - name: Emit build error summary on failure
+        if: failure()
+        run: |
+          if [ -f /tmp/yarp_build.log ]; then
+            echo "=== FAILURE DISK/MEM ==="
+            df -h / || true
+            free -h || true
+            echo "=== LAST 80 LINES ==="
+            tail -n 80 /tmp/yarp_build.log || true
+            python3 - <<'PY'
+          import re
+          with open("/tmp/yarp_build.log", "r", errors="replace") as f:
+              lines = f.read().splitlines()
+          errs = [l for l in lines if re.search(r'(FAILED:|error:|fatal error:|No such file|not found|Killed|No space)', l)]
+          summary = "\n".join(errs[-15:] if errs else lines[-20:])
+          if len(summary) > 1800:
+              summary = summary[-1800:]
+          summary_enc = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=YARP Build Failure::{summary_enc}")
+          PY
+          fi
+
+      - name: Verify vendor_boot.img (Header v4 & fixes)
+        id: verify
+        run: |
+          PROD="$HOME/yarp/out/target/product/fogos"
+          IMG="$PROD/vendor_boot.img"
+          test -f "$IMG"
+          SIZE=$(stat -c%s "$IMG")
+          echo "vendor_boot.img size: $SIZE bytes"
+          MAX_SIZE=100663296
+          if [ "$SIZE" -gt "$MAX_SIZE" ]; then
+            echo "ERROR: vendor_boot.img exceeds partition size ($MAX_SIZE)!"
+            exit 1
+          fi
+          python3 - "$IMG" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], 'rb') as f:
+              magic = f.read(8)
+              ver, page_size, kernel_addr, ramdisk_addr, vendor_ramdisk_size = struct.unpack('<5I', f.read(20))
+          print(f"Magic: {magic!r}")
+          print(f"Header version: {ver}")
+          print(f"Page size: {page_size}")
+          print(f"Vendor ramdisk size: {vendor_ramdisk_size} bytes ({vendor_ramdisk_size/1048576:.2f} MiB)")
+          assert magic == b'VNDRBOOT', f'Bad magic: {magic!r}'
+          assert ver == 4, f'Expected header v4, got {ver}'
+          print("VENDOR_BOOT_V4_HEADER_OK")
+          PY
+          # Verify key fixed files are inside recovery root
+          grep -n 'usb_otg' "$PROD/recovery/root/system/etc/twrp.flags"
+          grep -n 'xhci-hcd' "$PROD/recovery/root/system/etc/recovery.fstab"
+          ls -lh "$PROD/recovery/root/lib/firmware/"
+          ls -lh "$PROD/recovery/root/system/bin/mount.ntfs" "$PROD/recovery/root/system/bin/fsck.exfat" 2>/dev/null || true
+
+          OUT_DIR="$GITHUB_WORKSPACE/release_out"
+          mkdir -p "$OUT_DIR"
+          STAMP=$(date -u +%Y%m%d-%H%M)
+          TAG="yarp-16.0-fogos-6.1-${STAMP}"
+          OUT_IMG="$OUT_DIR/YARP-16.0-fogos-6.1-vendor_boot-fixed-${STAMP}.img"
+          cp "$IMG" "$OUT_IMG"
+          (cd "$OUT_DIR" && sha256sum "$(basename "$OUT_IMG")" > "$(basename "$OUT_IMG").sha256")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "filename=$(basename "$OUT_IMG")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d' ' -f1 "$OUT_DIR/$(basename "$OUT_IMG").sha256")" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/$(basename "$OUT_IMG").sha256"
+
+      - name: Upload YARP fixed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yarp-16.0-fogos-6.1-vendor_boot-fixed
+          path: release_out/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.verify.outputs.tag }}
+          name: "YARP 16.0 (Fixed) for Moto G34/G45 5G (fogos, Linux 6.1) — ${{ steps.verify.outputs.tag }}"
+          body: |
+            Unofficial **YARP (`twrp-16.0`)** (`vendor_boot.img`, Boot Header v4) with targeted fixes for **Motorola Moto G34/G45 5G (`fogos`) — Linux 6.1 (`Motorola-Sedona61`)**.
+
+            ### Fixes & Improvements Included
+            - **USB OTG pendrive fixes**:
+              - Added explicit `/usb_otg` entry (`/dev/block/sdg1`, `/dev/block/sdg`, `fsflags="utf8"`) in `twrp.flags`
+              - Updated `recovery.fstab` USB OTG sysfs path to match `Motorola-Sedona61` (`*.ssusb/*.dwc3/xhci-hcd.*.auto*`)
+              - Enabled `TW_INCLUDE_NTFS_3G := true` (FAT32 + exFAT + NTFS support)
+              - Added clean `UDC "none"` + `rm f1` reset in `init.recovery.usb.rc` (`sys.usb.config=none`)
+            - **FBE decryption reliability fixes**:
+              - Cleaned `TW_OVERRIDE_SYSTEM_PROPS` (removed empty leading/trailing `;`)
+              - Added `TW_SYSTEM_BUILD_PROP_ADDITIONAL_PATHS := system/build.prop` (finds ROM release/patch props on SAR & OneUI ports)
+              - Added proper `wait` barriers for `modem${ro.boot.slot_suffix}`, `persist`, RPMB (`/dev/0:0:0:49476`, `/dev/sg1`), `/dev/qseecom`, and `dma_heap` before launching `qseecomd`
+            - **Touch firmware (all panels)**: Bundled `ILITEK_FW`, `chipone_firmware.bin`, FocalTech (`ft3681`), and Goodix (`gt9916S`) blobs into `vendor_ramdisk/lib/firmware/`, `recovery/root/lib/firmware/`, and tmpfs `/vendor/firmware`
+            - **DTB & modules**: Latest `Motorola-Sedona61/android_device_motorola_fogos-kernel` (`6.1/`)
+            - **SHA-256**: `${{ steps.verify.outputs.sha256 }}`
+
+            > ⚠️ **Linux 6.1 ROMs ONLY!** Do **not** flash this `vendor_boot.img` on a Linux 5.4 ROM. Always back up your current `vendor_boot` partition first.
+            >
+            > Flash command:
+            > ```bash
+            > fastboot flash vendor_boot ${{ steps.verify.outputs.filename }}
+            > fastboot reboot recovery
+            > ```
+          files: release_out/*
