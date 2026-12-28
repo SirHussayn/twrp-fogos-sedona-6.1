@@ -115,7 +115,14 @@ jobs:
 
           echo "==> Checking TW_OVERRIDE_SYSTEM_PROPS quoting safety..."
           grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
-          sed -i 's|^TW_OVERRIDE_SYSTEM_PROPS := ;ro\.build\.version\.release;ro\.build\.version\.release=ro\.system\.build\.version\.release;ro\.build\.version\.security_patch;ro\.vendor\.build\.security_patch;$|TW_OVERRIDE_SYSTEM_PROPS := "ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch"|' device/motorola/fogos/BoardConfig.mk
+          python3 - <<'PY'
+          p = "device/motorola/fogos/BoardConfig.mk"
+          old = 'TW_OVERRIDE_SYSTEM_PROPS := ;ro.build.version.release;ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch;'
+          new = '''TW_OVERRIDE_SYSTEM_PROPS := '"ro.build.version.release;ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch"' '''.strip()
+          txt = open(p, "r").read()
+          assert old in txt, "Expected TW_OVERRIDE_SYSTEM_PROPS line not found!"
+          open(p, "w").write(txt.replace(old, new, 1))
+          PY
           grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
 
       - name: Sync latest Motorola-Sedona61 6.1 DTB and verify recovery modules
@@ -182,11 +189,34 @@ jobs:
           lunch "twrp_fogos-ap2a-${{ inputs.lunch_variant }}"
           ionice -c 3 -p $$ || true
           renice -n 10 -p $$ || true
-          m -j2 adbd vendorbootimage
+          set -o pipefail
+          m -j2 adbd vendorbootimage 2>&1 | tee /tmp/twrp_build.log
           kill $HB_PID 2>/dev/null || true
           echo "=== POST-BUILD RESOURCES ==="
           free -h
           df -h
+
+      - name: Emit build error summary on failure
+        if: failure()
+        run: |
+          if [ -f /tmp/twrp_build.log ]; then
+            echo "=== FAILURE DISK/MEM ==="
+            df -h / || true
+            free -h || true
+            echo "=== LAST 80 LINES ==="
+            tail -n 80 /tmp/twrp_build.log || true
+            python3 - <<'PY'
+          import re
+          with open("/tmp/twrp_build.log", "r", errors="replace") as f:
+              lines = f.read().splitlines()
+          errs = [l for l in lines if re.search(r'(FAILED:|error:|fatal error:|No such file|not found|Killed|No space)', l)]
+          summary = "\n".join(errs[-15:] if errs else lines[-20:])
+          if len(summary) > 1800:
+              summary = summary[-1800:]
+          summary_enc = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=TWRP Build Failure::{summary_enc}")
+          PY
+          fi
 
       - name: Verify vendor_boot.img (Header v4 & Official TWRP)
         id: verify
