@@ -1,23 +1,23 @@
-# TWRP 3.7.1_14 — Motorola Moto G34 5G (`fogos`, Linux 6.1)
+# OrangeFox Recovery R12.0 (`fox_14.1`) — Motorola Moto G34/G45 5G (`fogos`, Linux 6.1)
 
-Unofficial **TeamWin TWRP `3.7.1_14`** (`vendor_boot.img`, Boot Header v4) for **Motorola-Sedona61 (Linux 6.1)** ROMs.
+Unofficial **OrangeFox Recovery R12.0 (`fox_14.1`)** (`vendor_boot.img`, Boot Header v4) for **Motorola-Sedona61 (Linux 6.1)** ROMs.
 
-- **Recovery Base**: Official `TeamWin/android_bootable_recovery` (`android-14.1`, classic TWRP GUI — not YARP)
-- **Manifest**: `minimal-manifest-twrp/platform_manifest_twrp_aosp` (`twrp-14.1`)
-- **Device Tree**: `moto-fogos/android_device_motorola_fogos-twrp`
+- **Recovery Base**: Official `OrangeFox/bootable/Recovery` (`fox_14.1`) + `OrangeFox/vendor/recovery` (`main`)
+- **Device Tree**: `moto-fogos/android_device_motorola_fogos-twrp` (`fox_14.1` branch)
 - **DTB & Recovery Modules**: Synced with `Motorola-Sedona61/android_device_motorola_fogos-kernel` (`lineage-24.0`, `6.1/`)
-- **Touch Fix**: Bundles `ILITEK_FW` and `chipone_firmware.bin` and copies them to tmpfs `/vendor/firmware` on `early-init` (`force_sysfs_fallback=1`)
-- **Included**: `qseecom_dlkm.ko` (FBE decryption), `leds-qpnp-vibrator-ldo.ko` (haptics), `adbd`, `fastbootd`, USB OTG fixes
+- **Touch Fix**: Bundles `ILITEK_FW` and `chipone_firmware.bin` in `vendor_ramdisk/lib/firmware/` and `recovery/root/lib/firmware/`, mounted to tmpfs `/vendor/firmware` on `early-init`
+- **Included**: `qseecom_dlkm.ko` (FBE decryption), `leds-qpnp-vibrator-ldo.ko` (haptics), `adbd`, `fastbootd`, KernelSU / KernelSU-Next / SukiSU support, USB OTG fixes
+- **Partition Layout**: Boot Header v4 `vendor_boot.img` (`100663296` bytes max)
 
 > **Important**: This `vendor_boot.img` is **only** for Linux **6.1** (`Motorola-Sedona61`) ROMs — do **not** flash it on Linux 5.4 ROMs. Always back up your current `vendor_boot` partition before flashing.
 
 ## Flashing
 ```bash
-fastboot flash vendor_boot twrp-3.7.1_14-fogos-6.1-vendor_boot-*.img
+fastboot flash vendor_boot OrangeFox-R12.0-fogos-6.1-vendor_boot-*.img
 fastboot reboot recovery
 ```
 
 ## Credits
-- TeamWin — TWRP (`android_bootable_recovery`)
-- `moto-fogos` / `Venkat3620` / `lazycodebuilder` — TWRP device tree
+- OrangeFox Recovery Project (`OrangeFox/bootable/Recovery`, `OrangeFox/vendor/recovery`)
+- `moto-fogos` / `Venkat3620` / `lazycodebuilder` / `heybyben` / `AzzyC` — device tree & OrangeFox adaptation
 - `Motorola-Sedona61` — Linux 6.1 kernel, DTB, and modules
