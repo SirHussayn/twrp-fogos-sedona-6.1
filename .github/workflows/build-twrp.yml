@@ -43,10 +43,11 @@ jobs:
 
       - name: Setup swap and check disk
         run: |
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=progress
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          swapon --show || true
+          sudo fallocate -l 8G /swapfile_twrp || sudo dd if=/dev/zero of=/swapfile_twrp bs=1M count=8192 status=progress
+          sudo chmod 600 /swapfile_twrp
+          sudo mkswap /swapfile_twrp
+          sudo swapon /swapfile_twrp
           free -h
           df -h
 
