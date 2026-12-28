@@ -1,0 +1,139 @@
+name: Repack Slim OrangeFox vendor_boot (<64 MiB ramdisk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag containing OrangeFox-R12.0-fogos-6.1-vendor_boot-*.img"
+        required: true
+        default: "ofox-14.1-fogos-6.1-20261228-1634"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install lz4 & cpio
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq lz4 cpio
+
+      - name: Download, filter OF_Magisk/KernelSU addons, repack (<64 MiB), and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p /tmp/repack
+          cd /tmp/repack
+          gh release download "$TAG" -R "${{ github.repository }}" -p "OrangeFox-R12.0-fogos-6.1-vendor_boot-2026*.img"
+          SRC_IMG=$(ls OrangeFox-R12.0-fogos-6.1-vendor_boot-2026*.img | head -n 1)
+          echo "Source: $SRC_IMG"
+
+          python3 - "$SRC_IMG" <<'PY'
+          import struct, hashlib, subprocess, sys
+
+          src = sys.argv[1]
+          d = open(src, "rb").read()
+          assert len(d) == 100663296
+          assert d[:8] == b"VNDRBOOT"
+          hdr_ver, page_size, kaddr, raddr, vnd_sz_old = struct.unpack_from("<5I", d, 8)
+          hdr_sz, dtb_sz, dtb_addr, tbl_sz, tbl_num, tbl_ent = struct.unpack_from("<IIQIII", d, 28+2048+20)
+          def align(n): return ((n + page_size - 1) // page_size) * page_size
+          off_r = align(hdr_sz)
+          off_d = off_r + align(vnd_sz_old)
+          off_t = off_d + align(dtb_sz)
+          dtb = d[off_d:off_d+dtb_sz]
+
+          # Extract both fragments
+          rsz0, roff0, rtype0 = struct.unpack_from("<III", d, off_t)
+          rsz1, roff1, rtype1 = struct.unpack_from("<III", d, off_t + tbl_ent)
+          frag0 = d[off_r+roff0 : off_r+roff0+rsz0]
+          frag1 = d[off_r+roff1 : off_r+roff1+rsz1]
+
+          cpio1 = subprocess.run(["lz4", "-d", "-c"], input=frag1, capture_output=True, check=True).stdout
+          out = bytearray()
+          pos = 0
+          removed = 0
+          removed_bytes = 0
+          while pos < len(cpio1):
+              assert cpio1[pos:pos+6] == b"070701"
+              hdr_c = cpio1[pos:pos+110]
+              namesize = int(hdr_c[94:102], 16)
+              filesize = int(hdr_c[54:62], 16)
+              hdr_end = (pos + 110 + namesize + 3) & ~3
+              name = cpio1[pos+110:pos+110+namesize-1].decode("utf-8", "replace")
+              data_end = (hdr_end + filesize + 3) & ~3
+              if name.startswith("FFiles/OF_Magisk") or name.startswith("FFiles/KernelSU"):
+                  removed += 1
+                  removed_bytes += filesize
+              else:
+                  out.extend(cpio1[pos:data_end])
+              pos = data_end
+              if name == "TRAILER!!!":
+                  break
+          print(f"Removed {removed} addon entries ({removed_bytes/1048576:.2f} MiB raw)")
+          frag1_new = subprocess.run(["lz4", "-l", "-12", "--favor-decSpeed", "-c"], input=bytes(out), capture_output=True, check=True).stdout
+
+          # Verify frag1_new decompresses cleanly and has key entries
+          verify_cpio = subprocess.run(["lz4", "-d", "-c"], input=frag1_new, capture_output=True, check=True).stdout
+          entries = set(subprocess.run(["cpio", "-t"], input=verify_cpio, capture_output=True, check=True).stdout.decode().splitlines())
+          for must in ["init", "system/bin/init", "system/bin/recovery", "system/bin/adbd", "system/bin/fastbootd",
+                       "init.recovery.qcom.rc", "lib/firmware/ILITEK_FW", "lib/firmware/chipone_firmware.bin",
+                       "vendor/lib/modules/qseecom_dlkm.ko", "vendor/lib/modules/leds-qpnp-vibrator-ldo.ko",
+                       "sbin/foxstart.sh", "twres/ui.xml"]:
+              assert must in entries, f"MISSING {must}"
+
+          # Rebuild vendor_boot v4 header + ramdisks + DTB + table + updated AVB0 hash footer
+          new_vnd_sz = len(frag0) + len(frag1_new)
+          assert new_vnd_sz < 64 * 1024 * 1024, f"Still >= 64 MiB: {new_vnd_sz}"
+          hdr = bytearray(d[:hdr_sz])
+          struct.pack_into("<I", hdr, 24, new_vnd_sz)
+          table = bytearray(d[off_t:off_t+tbl_sz])
+          struct.pack_into("<II", table, 0, len(frag0), 0)
+          struct.pack_into("<II", table, tbl_ent, len(frag1_new), len(frag0))
+
+          img = bytearray()
+          img.extend(hdr)
+          img.extend(b"\x00" * (align(len(img)) - len(img)))
+          img.extend(frag0)
+          img.extend(frag1_new)
+          img.extend(b"\x00" * (align(len(img)) - len(img)))
+          img.extend(dtb)
+          img.extend(b"\x00" * (align(len(img)) - len(img)))
+          img.extend(table)
+          img.extend(b"\x00" * (align(len(img)) - len(img)))
+          new_orig_sz = len(img)
+
+          footer = bytearray(d[-64:])
+          assert footer[:4] == b"AVBf"
+          orig_sz_old, vb_off_old, vb_sz = struct.unpack(">QQQ", footer[12:36])
+          vb = bytearray(d[vb_off_old:vb_off_old+vb_sz])
+          assert vb[:4] == b"AVB0"
+          aux = bytearray(vb[256:])
+          base = aux.find(b"sha256\x00") - 24
+          part_len, salt_len, digest_len = struct.unpack(">III", aux[base+56:base+68])
+          salt = bytes(aux[base+132+part_len : base+132+part_len+salt_len])
+          old_digest = bytes(aux[base+132+part_len+salt_len : base+132+part_len+salt_len+digest_len])
+          assert hashlib.sha256(salt + d[:orig_sz_old]).digest() == old_digest
+          struct.pack_into(">Q", aux, base+16, new_orig_sz)
+          aux[base+132+part_len+salt_len : base+132+part_len+salt_len+digest_len] = hashlib.sha256(salt + bytes(img)).digest()
+          vb[256:] = aux
+
+          img.extend(vb)
+          img.extend(b"\x00" * (100663296 - 64 - len(img)))
+          struct.pack_into(">QQQ", footer, 12, new_orig_sz, new_orig_sz, vb_sz)
+          img.extend(footer)
+          assert len(img) == 100663296
+
+          out_name = "OrangeFox-R12.0-fogos-6.1-vendor_boot-slim-test.img"
+          open(out_name, "wb").write(img)
+          sha = hashlib.sha256(img).hexdigest()
+          open(out_name + ".sha256", "w").write(f"{sha}  {out_name}\n")
+          print(f"OK: {out_name} vnd_ramdisk={new_vnd_sz} ({new_vnd_sz/1048576:.2f} MiB) sha256={sha}")
+          PY
+
+          gh release upload "$TAG" -R "${{ github.repository }}" \
+            OrangeFox-R12.0-fogos-6.1-vendor_boot-slim-test.img \
+            OrangeFox-R12.0-fogos-6.1-vendor_boot-slim-test.img.sha256 --clobber
+          cat OrangeFox-R12.0-fogos-6.1-vendor_boot-slim-test.img.sha256
