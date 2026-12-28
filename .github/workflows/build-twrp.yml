@@ -43,7 +43,7 @@ jobs:
 
       - name: Setup swap and check disk
         run: |
-          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=progress
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=progress
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
@@ -83,7 +83,9 @@ jobs:
         run: |
           cd "$HOME/twrp"
           repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --fail-fast
+          echo "=== DISK AFTER SYNC ==="
           df -h
+          du -sh .repo/ ./* 2>/dev/null | sort -hr | head -n 20 || true
 
       - name: Sync latest Motorola-Sedona61 6.1 DTB and verify recovery modules
         if: ${{ inputs.sync_sedona_prebuilts }}
@@ -128,12 +130,31 @@ jobs:
       - name: Build TWRP vendor_boot.img
         run: |
           cd "$HOME/twrp"
+          # Keep Runner.Worker responsive by limiting parallelism, heap, and scheduling priority
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           export USE_CCACHE=0
+          export _JAVA_OPTIONS="-Xmx4g"
+          export NINJA_STATUS="[%f/%t %p %e] "
+          echo "=== PRE-BUILD RESOURCES ==="
+          free -h
+          df -h
+          # Periodic lightweight heartbeat so logs stay visible and runner stays monitored
+          (while true; do
+            sleep 120
+            echo "=== HEARTBEAT $(date -u +%H:%M:%S) ==="
+            free -h | head -n 3
+            df -h / | tail -n 1
+          done) &
+          HB_PID=$!
+          trap "kill $HB_PID 2>/dev/null || true" EXIT
+
           source build/envsetup.sh
           lunch "twrp_fogos-bp2a-${{ inputs.lunch_variant }}"
-          mka adbd vendorbootimage -j"$(nproc --all)"
+          nice -n 10 ionice -c 3 m -j2 adbd vendorbootimage
+          kill $HB_PID 2>/dev/null || true
+          echo "=== POST-BUILD RESOURCES ==="
+          free -h
           df -h
 
       - name: Verify vendor_boot.img
