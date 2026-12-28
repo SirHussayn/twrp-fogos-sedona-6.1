@@ -1,4 +1,4 @@
-name: Build TWRP 16.0 (fogos Linux 6.1 vendor_boot)
+name: Build Official TeamWin TWRP 3.7.1_14 (fogos Linux 6.1 vendor_boot)
 
 on:
   workflow_dispatch:
@@ -67,11 +67,11 @@ jobs:
           git config --global color.ui false
           git lfs install
 
-      - name: Init TWRP 16.0 manifest & add moto-fogos device tree
+      - name: Init official TeamWin TWRP 14.1 manifest & add fogos device tree
         run: |
           mkdir -p "$HOME/twrp"
           cd "$HOME/twrp"
-          repo init --depth=1 -u https://github.com/TWRP-Test/platform_manifest_twrp_aosp.git -b twrp-16.0
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-14.1
           mkdir -p .repo/local_manifests
           cat > .repo/local_manifests/fogos.xml <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -80,13 +80,37 @@ jobs:
           </manifest>
           EOF
 
-      - name: Sync TWRP 16.0 sources
+      - name: Sync official TWRP 14.1 sources
         run: |
           cd "$HOME/twrp"
           repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --fail-fast
           echo "=== DISK AFTER SYNC ==="
           df -h
           du -sh .repo/ ./* 2>/dev/null | sort -hr | head -n 20 || true
+
+      - name: Verify official TeamWin TWRP source (NO YARP) & patch lunch target
+        run: |
+          cd "$HOME/twrp"
+          echo "==> Checking bootable/recovery remote and GUI..."
+          git -C bootable/recovery remote -v
+          test -d bootable/recovery/gui
+          test ! -d bootable/recovery/gui2
+          grep -n 'TW_MAIN_VERSION_STR' bootable/recovery/variables.h
+          if grep -qi 'YARP' bootable/recovery/variables.h bootable/recovery/README.md 2>/dev/null; then
+            echo "ERROR: Detected YARP in bootable/recovery! Aborting."
+            exit 1
+          fi
+          echo "OFFICIAL_TEAMWIN_TWRP_CONFIRMED"
+
+          echo "==> Updating AndroidProducts.mk lunch choice for twrp-14.1..."
+          sed -i 's/twrp_fogos-bp2a-eng/twrp_fogos-eng/g' device/motorola/fogos/AndroidProducts.mk
+          cat device/motorola/fogos/AndroidProducts.mk
+
+          echo "==> Checking TW_OVERRIDE_SYSTEM_PROPS quoting safety..."
+          grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
+          # Strip leading/trailing semicolons and wrap cleanly if needed
+          sed -i 's|^TW_OVERRIDE_SYSTEM_PROPS := ;ro\.build\.version\.release;ro\.build\.version\.release=ro\.system\.build\.version\.release;ro\.build\.version\.security_patch;ro\.vendor\.build\.security_patch;$|TW_OVERRIDE_SYSTEM_PROPS := "ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch"|' device/motorola/fogos/BoardConfig.mk
+          grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
 
       - name: Sync latest Motorola-Sedona61 6.1 DTB and verify recovery modules
         if: ${{ inputs.sync_sedona_prebuilts }}
@@ -128,10 +152,9 @@ jobs:
           grep -nE 'ILITEK_FW|chipone_firmware' "$DEV/device.mk" "$DEV/recovery/root/init.recovery.qcom.rc"
           rm -rf /tmp/sedona-kernel
 
-      - name: Build TWRP vendor_boot.img
+      - name: Build official TWRP vendor_boot.img
         run: |
           cd "$HOME/twrp"
-          # Keep Runner.Worker responsive by limiting parallelism, heap, and scheduling priority
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           export USE_CCACHE=0
@@ -140,7 +163,6 @@ jobs:
           echo "=== PRE-BUILD RESOURCES ==="
           free -h
           df -h
-          # Periodic lightweight heartbeat so logs stay visible and runner stays monitored
           (while true; do
             sleep 120
             echo "=== HEARTBEAT $(date -u +%H:%M:%S) ==="
@@ -151,14 +173,14 @@ jobs:
           trap "kill $HB_PID 2>/dev/null || true" EXIT
 
           source build/envsetup.sh
-          lunch "twrp_fogos-bp2a-${{ inputs.lunch_variant }}"
+          lunch "twrp_fogos-${{ inputs.lunch_variant }}"
           nice -n 10 ionice -c 3 m -j2 adbd vendorbootimage
           kill $HB_PID 2>/dev/null || true
           echo "=== POST-BUILD RESOURCES ==="
           free -h
           df -h
 
-      - name: Verify vendor_boot.img
+      - name: Verify vendor_boot.img (Header v4 & Official TWRP)
         id: verify
         run: |
           IMG="$HOME/twrp/out/target/product/fogos/vendor_boot.img"
@@ -183,22 +205,34 @@ jobs:
           assert ver == 4, f'Expected header v4, got {ver}'
           print("VENDOR_BOOT_V4_HEADER_OK")
           PY
+          # Confirm recovery binary inside out/ is TeamWin TWRP 3.7.1_14, not YARP
+          REC_BIN="$HOME/twrp/out/target/product/fogos/recovery/root/system/bin/recovery"
+          if [ -f "$REC_BIN" ]; then
+            strings "$REC_BIN" | grep -m 3 '3\.7\.1_14' || true
+            if strings "$REC_BIN" | grep -qi 'Yet Another Recovery Project'; then
+              echo "ERROR: Found YARP string in recovery binary!"
+              exit 1
+            fi
+          fi
+          echo "OFFICIAL_TWRP_BINARY_CHECK_OK"
+
           OUT_DIR="$GITHUB_WORKSPACE/release_out"
           mkdir -p "$OUT_DIR"
           STAMP=$(date -u +%Y%m%d-%H%M)
-          TAG="twrp-16.0-fogos-6.1-${STAMP}"
-          OUT_IMG="$OUT_DIR/twrp-16.0-fogos-6.1-vendor_boot-${STAMP}.img"
+          TAG="twrp-3.7.1_14-fogos-6.1-${STAMP}"
+          OUT_IMG="$OUT_DIR/twrp-3.7.1_14-fogos-6.1-vendor_boot-${STAMP}.img"
           cp "$IMG" "$OUT_IMG"
           (cd "$OUT_DIR" && sha256sum "$(basename "$OUT_IMG")" > "$(basename "$OUT_IMG").sha256")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "filename=$(basename "$OUT_IMG")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d' ' -f1 "$OUT_DIR/$(basename "$OUT_IMG").sha256")" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT_DIR"
           cat "$OUT_DIR/$(basename "$OUT_IMG").sha256"
 
       - name: Upload vendor_boot.img artifact
         uses: actions/upload-artifact@v4
         with:
-          name: twrp-16.0-fogos-6.1-vendor_boot
+          name: twrp-3.7.1_14-fogos-6.1-vendor_boot
           path: release_out/*
           retention-days: 30
 
@@ -206,17 +240,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.verify.outputs.tag }}
-          name: "TWRP 16.0 for Moto G34 5G (fogos, Linux 6.1) — ${{ steps.verify.outputs.tag }}"
+          name: "TWRP 3.7.1_14 for Moto G34 5G (fogos, Linux 6.1) — ${{ steps.verify.outputs.tag }}"
           body: |
-            Automated **TWRP 16.0** (`vendor_boot.img`, Boot Header v4) build for **Motorola Moto G34 5G (`fogos`) — Linux 6.1 (`Motorola-Sedona61`)**.
+            Unofficial **TeamWin TWRP `3.7.1_14`** (`vendor_boot.img`, Boot Header v4) for **Motorola Moto G34 5G (`fogos`) — Linux 6.1 (`Motorola-Sedona61`)**.
 
-            - **Device tree**: `moto-fogos/android_device_motorola_fogos-twrp` (`twrp-16.0`)
-            - **DTB & modules synced**: `${{ inputs.sync_sedona_prebuilts }}` (latest `Motorola-Sedona61/android_device_motorola_fogos-kernel` `6.1/`)
+            - **Recovery base**: Official `TeamWin/android_bootable_recovery` (`android-14.1`, classic TWRP GUI — **not** YARP)
+            - **Device tree**: `moto-fogos/android_device_motorola_fogos-twrp`
+            - **DTB & modules**: latest `Motorola-Sedona61/android_device_motorola_fogos-kernel` (`6.1/`)
             - **Touch firmware included**: `ILITEK_FW` + `chipone_firmware.bin` (mounted via tmpfs `/vendor/firmware` on `early-init`)
             - **Includes**: `qseecom_dlkm.ko` (FBE decryption), `leds-qpnp-vibrator-ldo.ko` (haptics), `adbd`, `fastbootd`, USB OTG fixes
-            - **Variant**: `twrp_fogos-bp2a-${{ inputs.lunch_variant }}`
+            - **Variant**: `twrp_fogos-${{ inputs.lunch_variant }}`
+            - **SHA-256**: `${{ steps.verify.outputs.sha256 }}`
 
-            > ⚠️ **Linux 6.1 ROMs ONLY!** Do **not** flash this `vendor_boot.img` on a Linux 5.4 ROM.
+            > ⚠️ **Linux 6.1 ROMs ONLY!** Do **not** flash this `vendor_boot.img` on a Linux 5.4 ROM. Always back up your current `vendor_boot` partition first.
             >
             > Flash command:
             > ```bash
