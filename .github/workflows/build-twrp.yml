@@ -1,4 +1,4 @@
-name: Build Official TeamWin TWRP 3.7.1_14 (fogos Linux 6.1 vendor_boot)
+name: Build OrangeFox 14.1 (fogos Linux 6.1 vendor_boot)
 
 on:
   workflow_dispatch:
@@ -44,10 +44,10 @@ jobs:
       - name: Setup swap and check disk
         run: |
           swapon --show || true
-          sudo fallocate -l 8G /swapfile_twrp || sudo dd if=/dev/zero of=/swapfile_twrp bs=1M count=8192 status=progress
-          sudo chmod 600 /swapfile_twrp
-          sudo mkswap /swapfile_twrp
-          sudo swapon /swapfile_twrp
+          sudo fallocate -l 8G /swapfile_ofox || sudo dd if=/dev/zero of=/swapfile_ofox bs=1M count=8192 status=progress
+          sudo chmod 600 /swapfile_ofox
+          sudo mkswap /swapfile_ofox
+          sudo swapon /swapfile_ofox
           free -h
           df -h
 
@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            git git-lfs curl wget zip unzip tar xz-utils zstd cpio rsync \
+            git git-lfs curl wget zip unzip tar xz-utils zstd cpio rsync patch gnupg \
             build-essential bc bison flex gperf device-tree-compiler \
             libssl-dev libelf-dev libncurses-dev zlib1g-dev \
             libxml2-utils xsltproc squashfs-tools lz4 \
@@ -67,68 +67,60 @@ jobs:
           git config --global color.ui false
           git lfs install
 
-      - name: Init official TeamWin TWRP 14.1 manifest & add fogos device tree
+      - name: Sync official OrangeFox 14.1 sources (NO YARP)
         run: |
-          mkdir -p "$HOME/twrp"
-          cd "$HOME/twrp"
-          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-14.1
-          mkdir -p .repo/local_manifests
-          cat > .repo/local_manifests/fogos.xml <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <manifest>
-            <project path="device/motorola/fogos" name="moto-fogos/android_device_motorola_fogos-twrp" remote="github" revision="twrp-16.0" clone-depth="1" />
-          </manifest>
-          EOF
-
-      - name: Sync official TWRP 14.1 sources
-        run: |
-          cd "$HOME/twrp"
-          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --fail-fast
+          mkdir -p "$HOME/ofox_sync"
+          git clone --depth=1 https://gitlab.com/OrangeFox/sync.git "$HOME/ofox_sync/sync"
+          cd "$HOME/ofox_sync/sync"
+          export USE_SSH=0
+          bash ./orangefox_sync.sh --branch 14.1 --path "$HOME/ofox"
           echo "=== CLEAN UNUSED SYNCED BLOAT ==="
+          cd "$HOME/ofox"
           rm -rf cts kernel/prebuilts prebuilts/bazel/darwin-x86_64 prebuilts/abi-dumps device/google/cuttlefish*
           echo "=== DISK AFTER SYNC & CLEANUP ==="
           df -h
           du -sh .repo/ ./* 2>/dev/null | sort -hr | head -n 15 || true
-          echo "=== PREBUILTS BREAKDOWN ==="
-          du -sh prebuilts/* 2>/dev/null | sort -hr | head -n 15 || true
 
-      - name: Verify official TeamWin TWRP source (NO YARP) & patch lunch target
+      - name: Verify OrangeFox 14.1 source (NO YARP) & clone fogos fox_14.1 device tree
         run: |
-          cd "$HOME/twrp"
-          echo "==> Checking bootable/recovery remote and GUI..."
+          cd "$HOME/ofox"
+          echo "==> Verifying official OrangeFox recovery & vendor repos (NO YARP)..."
           git -C bootable/recovery remote -v
-          test -d bootable/recovery/gui
+          git -C bootable/recovery remote -v | grep -qi 'OrangeFox/bootable/Recovery'
           test ! -d bootable/recovery/gui2
-          grep -n 'TW_MAIN_VERSION_STR' bootable/recovery/variables.h
-          if grep -qi 'YARP' bootable/recovery/variables.h bootable/recovery/README.md 2>/dev/null; then
+          test -f bootable/recovery/orangefox.mk
+          if grep -qi 'Yet Another Recovery Project' bootable/recovery/variables.h bootable/recovery/README.md 2>/dev/null; then
             echo "ERROR: Detected YARP in bootable/recovery! Aborting."
             exit 1
           fi
-          echo "OFFICIAL_TEAMWIN_TWRP_CONFIRMED"
+          grep -n 'FOX_RECOVERY_NAME' bootable/recovery/variables.h
+          grep -q 'orangefox_envsetup' build/envsetup.sh
+          grep -q 'FOX_VENDOR := vendor/recovery/OrangeFox_A14.sh' build/core/Makefile
+          test -f vendor/recovery/OrangeFox_vendor.sh
+          test -d system/update_engine
+          test -d system/vold
+          test -d external/zstd
+          test -d external/se_omapi
+          echo "OFFICIAL_ORANGEFOX_14_1_CONFIRMED"
 
-          echo "==> Checking available release configs..."
-          ls -la build/release/build_config/ || true
-
-          echo "==> Updating AndroidProducts.mk lunch choice for twrp-14.1 (ap2a)..."
-          sed -i 's/twrp_fogos-bp2a-eng/twrp_fogos-ap2a-eng/g' device/motorola/fogos/AndroidProducts.mk
+          echo "==> Cloning moto-fogos fox_14.1 device tree..."
+          rm -rf device/motorola/fogos
+          mkdir -p device/motorola
+          git clone --depth=1 --branch fox_14.1 \
+            https://github.com/moto-fogos/android_device_motorola_fogos-twrp.git \
+            device/motorola/fogos
           cat device/motorola/fogos/AndroidProducts.mk
+          grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
+          grep -n 'FOX_BUILD_DEVICE\|OF_MAINTAINER\|FIXED_DECRYPT' device/motorola/fogos/vendorsetup.sh device/motorola/fogos/fox_fogos.mk || true
 
-          echo "==> Checking TW_OVERRIDE_SYSTEM_PROPS quoting safety..."
-          grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
-          python3 - <<'PY'
-          p = "device/motorola/fogos/BoardConfig.mk"
-          old = 'TW_OVERRIDE_SYSTEM_PROPS := ;ro.build.version.release;ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch;'
-          new = '''TW_OVERRIDE_SYSTEM_PROPS := '"ro.build.version.release;ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch"' '''.strip()
-          txt = open(p, "r").read()
-          assert old in txt, "Expected TW_OVERRIDE_SYSTEM_PROPS line not found!"
-          open(p, "w").write(txt.replace(old, new, 1))
-          PY
-          grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
+          if [ "${{ inputs.lunch_variant }}" != "eng" ]; then
+            sed -i "s/twrp_fogos-ap2a-eng/twrp_fogos-ap2a-${{ inputs.lunch_variant }}/g" device/motorola/fogos/AndroidProducts.mk
+          fi
 
       - name: Sync latest Motorola-Sedona61 6.1 DTB and verify recovery modules
         if: ${{ inputs.sync_sedona_prebuilts }}
         run: |
-          cd "$HOME/twrp"
+          cd "$HOME/ofox"
           echo "==> Fetching latest Motorola-Sedona61 6.1 kernel prebuilts (DTB + modules check)..."
           git clone --depth=1 --branch lineage-24.0 --filter=blob:none --no-checkout \
             https://github.com/Motorola-Sedona61/android_device_motorola_fogos-kernel.git /tmp/sedona-kernel
@@ -165,12 +157,13 @@ jobs:
           grep -nE 'ILITEK_FW|chipone_firmware' "$DEV/device.mk" "$DEV/recovery/root/init.recovery.qcom.rc"
           rm -rf /tmp/sedona-kernel
 
-      - name: Build official TWRP vendor_boot.img
+      - name: Build OrangeFox 14.1 vendor_boot.img
         run: |
-          cd "$HOME/twrp"
+          cd "$HOME/ofox"
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           export USE_CCACHE=0
+          export FOX_BUILD_DEVICE=fogos
           export _JAVA_OPTIONS="-Xmx4g"
           export NINJA_STATUS="[%f/%t %p %e] "
           echo "=== PRE-BUILD RESOURCES ==="
@@ -187,41 +180,47 @@ jobs:
 
           source build/envsetup.sh
           lunch "twrp_fogos-ap2a-${{ inputs.lunch_variant }}"
+          echo "=== VERIFY FOX ENV ==="
+          ls -lh /tmp/fogos/fox_env.sh
+          grep -E 'FOX_|OF_' /tmp/fogos/fox_env.sh | head -n 40 || true
+
           ionice -c 3 -p $$ || true
           renice -n 10 -p $$ || true
           set -o pipefail
-          m -j2 adbd vendorbootimage 2>&1 | tee /tmp/twrp_build.log
+          m -j2 adbd vendorbootimage 2>&1 | tee /tmp/ofox_build.log
           kill $HB_PID 2>/dev/null || true
           echo "=== POST-BUILD RESOURCES ==="
           free -h
           df -h
+          ls -lh out/target/product/fogos/vendor_boot.img out/target/product/fogos/OrangeFox-* 2>/dev/null || true
 
       - name: Emit build error summary on failure
         if: failure()
         run: |
-          if [ -f /tmp/twrp_build.log ]; then
+          if [ -f /tmp/ofox_build.log ]; then
             echo "=== FAILURE DISK/MEM ==="
             df -h / || true
             free -h || true
             echo "=== LAST 80 LINES ==="
-            tail -n 80 /tmp/twrp_build.log || true
+            tail -n 80 /tmp/ofox_build.log || true
             python3 - <<'PY'
           import re
-          with open("/tmp/twrp_build.log", "r", errors="replace") as f:
+          with open("/tmp/ofox_build.log", "r", errors="replace") as f:
               lines = f.read().splitlines()
           errs = [l for l in lines if re.search(r'(FAILED:|error:|fatal error:|No such file|not found|Killed|No space)', l)]
           summary = "\n".join(errs[-15:] if errs else lines[-20:])
           if len(summary) > 1800:
               summary = summary[-1800:]
           summary_enc = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::error title=TWRP Build Failure::{summary_enc}")
+          print(f"::error title=OrangeFox Build Failure::{summary_enc}")
           PY
           fi
 
-      - name: Verify vendor_boot.img (Header v4 & Official TWRP)
+      - name: Verify vendor_boot.img (Header v4 & OrangeFox 14.1)
         id: verify
         run: |
-          IMG="$HOME/twrp/out/target/product/fogos/vendor_boot.img"
+          PROD="$HOME/ofox/out/target/product/fogos"
+          IMG="$PROD/vendor_boot.img"
           test -f "$IMG"
           SIZE=$(stat -c%s "$IMG")
           echo "vendor_boot.img size: $SIZE bytes"
@@ -243,34 +242,44 @@ jobs:
           assert ver == 4, f'Expected header v4, got {ver}'
           print("VENDOR_BOOT_V4_HEADER_OK")
           PY
-          # Confirm recovery binary inside out/ is TeamWin TWRP 3.7.1_14, not YARP
-          REC_BIN="$HOME/twrp/out/target/product/fogos/recovery/root/system/bin/recovery"
+          # Confirm recovery binary inside out/ is OrangeFox, NOT YARP
+          REC_BIN="$PROD/recovery/root/system/bin/recovery"
           if [ -f "$REC_BIN" ]; then
-            strings "$REC_BIN" | grep -m 3 '3\.7\.1_14' || true
+            strings "$REC_BIN" | grep -m 5 'OrangeFox' || true
             if strings "$REC_BIN" | grep -qi 'Yet Another Recovery Project'; then
               echo "ERROR: Found YARP string in recovery binary!"
               exit 1
             fi
           fi
-          echo "OFFICIAL_TWRP_BINARY_CHECK_OK"
+          echo "OFFICIAL_ORANGEFOX_BINARY_CHECK_OK"
 
           OUT_DIR="$GITHUB_WORKSPACE/release_out"
           mkdir -p "$OUT_DIR"
           STAMP=$(date -u +%Y%m%d-%H%M)
-          TAG="twrp-3.7.1_14-fogos-6.1-${STAMP}"
-          OUT_IMG="$OUT_DIR/twrp-3.7.1_14-fogos-6.1-vendor_boot-${STAMP}.img"
+          TAG="ofox-14.1-fogos-6.1-${STAMP}"
+          OUT_IMG="$OUT_DIR/OrangeFox-R12.0-fogos-6.1-vendor_boot-${STAMP}.img"
           cp "$IMG" "$OUT_IMG"
           (cd "$OUT_DIR" && sha256sum "$(basename "$OUT_IMG")" > "$(basename "$OUT_IMG").sha256")
+          ZIP_LIST=""
+          for z in "$PROD"/OrangeFox-*.zip; do
+            if [ -f "$z" ]; then
+              bn="$(basename "$z")"
+              cp "$z" "$OUT_DIR/$bn"
+              (cd "$OUT_DIR" && sha256sum "$bn" > "$bn.sha256")
+              ZIP_LIST="$ZIP_LIST $bn"
+            fi
+          done
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "filename=$(basename "$OUT_IMG")" >> "$GITHUB_OUTPUT"
           echo "sha256=$(cut -d' ' -f1 "$OUT_DIR/$(basename "$OUT_IMG").sha256")" >> "$GITHUB_OUTPUT"
+          echo "zips=$ZIP_LIST" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT_DIR"
-          cat "$OUT_DIR/$(basename "$OUT_IMG").sha256"
+          cat "$OUT_DIR"/*.sha256
 
-      - name: Upload vendor_boot.img artifact
+      - name: Upload OrangeFox artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: twrp-3.7.1_14-fogos-6.1-vendor_boot
+          name: ofox-14.1-fogos-6.1-vendor_boot
           path: release_out/*
           retention-days: 30
 
@@ -278,17 +287,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.verify.outputs.tag }}
-          name: "TWRP 3.7.1_14 for Moto G34 5G (fogos, Linux 6.1) — ${{ steps.verify.outputs.tag }}"
+          name: "OrangeFox R12.0 (14.1) for Moto G34/G45 5G (fogos, Linux 6.1) — ${{ steps.verify.outputs.tag }}"
           body: |
-            Unofficial **TeamWin TWRP `3.7.1_14`** (`vendor_boot.img`, Boot Header v4) for **Motorola Moto G34 5G (`fogos`) — Linux 6.1 (`Motorola-Sedona61`)**.
+            Unofficial **OrangeFox Recovery R12.0 (`fox_14.1`)** (`vendor_boot.img`, Boot Header v4) for **Motorola Moto G34/G45 5G (`fogos`) — Linux 6.1 (`Motorola-Sedona61`)**.
 
-            - **Recovery base**: Official `TeamWin/android_bootable_recovery` (`android-14.1`, classic TWRP GUI — **not** YARP)
-            - **Device tree**: `moto-fogos/android_device_motorola_fogos-twrp`
+            - **Recovery base**: Official `OrangeFox/bootable/Recovery` (`fox_14.1`) + `OrangeFox/vendor/recovery` (`main`) — **not** YARP
+            - **Device tree**: `moto-fogos/android_device_motorola_fogos-twrp` (`fox_14.1`)
             - **DTB & modules**: latest `Motorola-Sedona61/android_device_motorola_fogos-kernel` (`6.1/`)
-            - **Touch firmware included**: `ILITEK_FW` + `chipone_firmware.bin` (mounted via tmpfs `/vendor/firmware` on `early-init`)
-            - **Includes**: `qseecom_dlkm.ko` (FBE decryption), `leds-qpnp-vibrator-ldo.ko` (haptics), `adbd`, `fastbootd`, USB OTG fixes
-            - **Variant**: `twrp_fogos-${{ inputs.lunch_variant }}`
-            - **SHA-256**: `${{ steps.verify.outputs.sha256 }}`
+            - **Touch firmware included**: `ILITEK_FW`, `chipone_firmware.bin`, FocalTech, Goodix (mounted via tmpfs `/vendor/firmware` on `early-init`)
+            - **Includes**: `qseecom_dlkm.ko` (FBE decryption), `leds-qpnp-vibrator-ldo.ko` (haptics), `adbd`, `fastbootd`, KernelSU/KernelSU-Next/SukiSU support, USB OTG fixes
+            - **Variant**: `twrp_fogos-ap2a-${{ inputs.lunch_variant }}`
+            - **`vendor_boot.img` SHA-256**: `${{ steps.verify.outputs.sha256 }}`
 
             > ⚠️ **Linux 6.1 ROMs ONLY!** Do **not** flash this `vendor_boot.img` on a Linux 5.4 ROM. Always back up your current `vendor_boot` partition first.
             >
