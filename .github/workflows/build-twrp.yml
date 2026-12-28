@@ -84,9 +84,13 @@ jobs:
         run: |
           cd "$HOME/twrp"
           repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --fail-fast
-          echo "=== DISK AFTER SYNC ==="
+          echo "=== CLEAN UNUSED SYNCED BLOAT ==="
+          rm -rf cts kernel/prebuilts prebuilts/bazel/darwin-x86_64 prebuilts/abi-dumps device/google/cuttlefish*
+          echo "=== DISK AFTER SYNC & CLEANUP ==="
           df -h
-          du -sh .repo/ ./* 2>/dev/null | sort -hr | head -n 20 || true
+          du -sh .repo/ ./* 2>/dev/null | sort -hr | head -n 15 || true
+          echo "=== PREBUILTS BREAKDOWN ==="
+          du -sh prebuilts/* 2>/dev/null | sort -hr | head -n 15 || true
 
       - name: Verify official TeamWin TWRP source (NO YARP) & patch lunch target
         run: |
@@ -102,13 +106,15 @@ jobs:
           fi
           echo "OFFICIAL_TEAMWIN_TWRP_CONFIRMED"
 
-          echo "==> Updating AndroidProducts.mk lunch choice for twrp-14.1..."
-          sed -i 's/twrp_fogos-bp2a-eng/twrp_fogos-eng/g' device/motorola/fogos/AndroidProducts.mk
+          echo "==> Checking available release configs..."
+          ls -la build/release/build_config/ || true
+
+          echo "==> Updating AndroidProducts.mk lunch choice for twrp-14.1 (ap2a)..."
+          sed -i 's/twrp_fogos-bp2a-eng/twrp_fogos-ap2a-eng/g' device/motorola/fogos/AndroidProducts.mk
           cat device/motorola/fogos/AndroidProducts.mk
 
           echo "==> Checking TW_OVERRIDE_SYSTEM_PROPS quoting safety..."
           grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
-          # Strip leading/trailing semicolons and wrap cleanly if needed
           sed -i 's|^TW_OVERRIDE_SYSTEM_PROPS := ;ro\.build\.version\.release;ro\.build\.version\.release=ro\.system\.build\.version\.release;ro\.build\.version\.security_patch;ro\.vendor\.build\.security_patch;$|TW_OVERRIDE_SYSTEM_PROPS := "ro.build.version.release=ro.system.build.version.release;ro.build.version.security_patch;ro.vendor.build.security_patch"|' device/motorola/fogos/BoardConfig.mk
           grep -n 'TW_OVERRIDE_SYSTEM_PROPS' device/motorola/fogos/BoardConfig.mk
 
@@ -173,7 +179,7 @@ jobs:
           trap "kill $HB_PID 2>/dev/null || true" EXIT
 
           source build/envsetup.sh
-          lunch "twrp_fogos-${{ inputs.lunch_variant }}"
+          lunch "twrp_fogos-ap2a-${{ inputs.lunch_variant }}"
           nice -n 10 ionice -c 3 m -j2 adbd vendorbootimage
           kill $HB_PID 2>/dev/null || true
           echo "=== POST-BUILD RESOURCES ==="
