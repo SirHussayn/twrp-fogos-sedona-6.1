@@ -95,7 +95,8 @@ jobs:
           fi
           grep -n 'FOX_RECOVERY_NAME' bootable/recovery/variables.h
           grep -q 'orangefox_envsetup' build/envsetup.sh
-          grep -q 'FOX_VENDOR := vendor/recovery/OrangeFox_A14.sh' build/core/Makefile
+          grep -q 'FOX_VENDOR := vendor/recovery/OrangeFox_A14.sh' build/core/config.mk
+          grep -q 'FOX_VENDOR' build/core/Makefile
           test -f vendor/recovery/OrangeFox_vendor.sh
           test -d system/update_engine
           test -d system/vold
