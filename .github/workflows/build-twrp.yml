@@ -1,0 +1,204 @@
+name: Build TWRP 16.0 (fogos Linux 6.1 vendor_boot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_sedona_prebuilts:
+        description: "Update DTB & recovery kernel modules from latest Motorola-Sedona61 6.1 kernel repo"
+        required: true
+        default: true
+        type: boolean
+      lunch_variant:
+        description: "Lunch build variant"
+        required: true
+        default: "eng"
+        type: choice
+        options:
+          - eng
+          - userdebug
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check initial resources
+        run: |
+          nproc
+          free -h
+          df -h
+
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_packages: "google-cloud-cli azure-cli powershell"
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/local/julia* /usr/local/lib/node_modules"
+
+      - name: Setup swap and check disk
+        run: |
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=progress
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            git git-lfs curl wget zip unzip tar xz-utils zstd cpio rsync \
+            build-essential bc bison flex gperf device-tree-compiler \
+            libssl-dev libelf-dev libncurses-dev zlib1g-dev \
+            libxml2-utils xsltproc squashfs-tools lz4 \
+            python3 python-is-python3 ccache
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+rx /usr/local/bin/repo
+          git config --global user.name "SirHussayn"
+          git config --global user.email "sirhussayn@users.noreply.github.com"
+          git config --global color.ui false
+          git lfs install
+
+      - name: Init TWRP 16.0 manifest & add moto-fogos device tree
+        run: |
+          mkdir -p "$HOME/twrp"
+          cd "$HOME/twrp"
+          repo init --depth=1 -u https://github.com/TWRP-Test/platform_manifest_twrp_aosp.git -b twrp-16.0
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/fogos.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <project path="device/motorola/fogos" name="moto-fogos/android_device_motorola_fogos-twrp" remote="github" revision="twrp-16.0" clone-depth="1" />
+          </manifest>
+          EOF
+
+      - name: Sync TWRP 16.0 sources
+        run: |
+          cd "$HOME/twrp"
+          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --fail-fast
+          df -h
+
+      - name: Sync latest Motorola-Sedona61 6.1 DTB and verify recovery modules
+        if: ${{ inputs.sync_sedona_prebuilts }}
+        run: |
+          cd "$HOME/twrp"
+          echo "==> Fetching latest Motorola-Sedona61 6.1 kernel prebuilts (DTB + modules check)..."
+          git clone --depth=1 --branch lineage-24.0 --filter=blob:none --no-checkout \
+            https://github.com/Motorola-Sedona61/android_device_motorola_fogos-kernel.git /tmp/sedona-kernel
+          git -C /tmp/sedona-kernel sparse-checkout init --cone
+          git -C /tmp/sedona-kernel sparse-checkout set 6.1/dtb 6.1/modules
+          git -C /tmp/sedona-kernel checkout
+
+          DEV="device/motorola/fogos"
+          echo "==> Checking DTB diff..."
+          sha256sum "$DEV/prebuilt/dtb/blair-moto-fogos-base.dtb" /tmp/sedona-kernel/6.1/dtb/blair-moto-fogos-base.dtb
+          cp -f /tmp/sedona-kernel/6.1/dtb/blair-moto-fogos-base.dtb "$DEV/prebuilt/dtb/blair-moto-fogos-base.dtb"
+
+          echo "==> Checking recovery modules against latest Sedona61 6.1..."
+          updated=0
+          while IFS= read -r mod; do
+            mod="${mod%$'\r'}"
+            [ -z "$mod" ] && continue
+            src="/tmp/sedona-kernel/6.1/modules/$mod"
+            dst="$DEV/prebuilt/modules/$mod"
+            if [ -f "$src" ]; then
+              if [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then
+                echo "  UPDATED: $mod"
+                cp -f "$src" "$dst"
+                updated=$((updated + 1))
+              fi
+            else
+              echo "  WARNING: $mod not found in Sedona61 6.1/modules/"
+            fi
+          done < "$DEV/prebuilt/modules.load.recovery"
+          echo "Total recovery modules updated: $updated"
+
+          echo "==> Verifying touch firmware blobs in device tree..."
+          ls -lh "$DEV/recovery/root/vendor/firmware/"
+          grep -nE 'ILITEK_FW|chipone_firmware' "$DEV/device.mk" "$DEV/recovery/root/init.recovery.qcom.rc"
+          rm -rf /tmp/sedona-kernel
+
+      - name: Build TWRP vendor_boot.img
+        run: |
+          cd "$HOME/twrp"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          export USE_CCACHE=0
+          source build/envsetup.sh
+          lunch "twrp_fogos-bp2a-${{ inputs.lunch_variant }}"
+          mka adbd vendorbootimage -j"$(nproc --all)"
+          df -h
+
+      - name: Verify vendor_boot.img
+        id: verify
+        run: |
+          IMG="$HOME/twrp/out/target/product/fogos/vendor_boot.img"
+          test -f "$IMG"
+          SIZE=$(stat -c%s "$IMG")
+          echo "vendor_boot.img size: $SIZE bytes"
+          MAX_SIZE=100663296
+          if [ "$SIZE" -gt "$MAX_SIZE" ]; then
+            echo "ERROR: vendor_boot.img exceeds partition size ($MAX_SIZE)!"
+            exit 1
+          fi
+          python3 - "$IMG" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], 'rb') as f:
+              magic = f.read(8)
+              ver, page_size, kernel_addr, ramdisk_addr, vendor_ramdisk_size = struct.unpack('<5I', f.read(20))
+          print(f"Magic: {magic!r}")
+          print(f"Header version: {ver}")
+          print(f"Page size: {page_size}")
+          print(f"Vendor ramdisk size: {vendor_ramdisk_size} bytes")
+          assert magic == b'VNDRBOOT', f'Bad magic: {magic!r}'
+          assert ver == 4, f'Expected header v4, got {ver}'
+          print("VENDOR_BOOT_V4_HEADER_OK")
+          PY
+          OUT_DIR="$GITHUB_WORKSPACE/release_out"
+          mkdir -p "$OUT_DIR"
+          STAMP=$(date -u +%Y%m%d-%H%M)
+          TAG="twrp-16.0-fogos-6.1-${STAMP}"
+          OUT_IMG="$OUT_DIR/twrp-16.0-fogos-6.1-vendor_boot-${STAMP}.img"
+          cp "$IMG" "$OUT_IMG"
+          (cd "$OUT_DIR" && sha256sum "$(basename "$OUT_IMG")" > "$(basename "$OUT_IMG").sha256")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "filename=$(basename "$OUT_IMG")" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/$(basename "$OUT_IMG").sha256"
+
+      - name: Upload vendor_boot.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-16.0-fogos-6.1-vendor_boot
+          path: release_out/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.verify.outputs.tag }}
+          name: "TWRP 16.0 for Moto G34 5G (fogos, Linux 6.1) — ${{ steps.verify.outputs.tag }}"
+          body: |
+            Automated **TWRP 16.0** (`vendor_boot.img`, Boot Header v4) build for **Motorola Moto G34 5G (`fogos`) — Linux 6.1 (`Motorola-Sedona61`)**.
+
+            - **Device tree**: `moto-fogos/android_device_motorola_fogos-twrp` (`twrp-16.0`)
+            - **DTB & modules synced**: `${{ inputs.sync_sedona_prebuilts }}` (latest `Motorola-Sedona61/android_device_motorola_fogos-kernel` `6.1/`)
+            - **Touch firmware included**: `ILITEK_FW` + `chipone_firmware.bin` (mounted via tmpfs `/vendor/firmware` on `early-init`)
+            - **Includes**: `qseecom_dlkm.ko` (FBE decryption), `leds-qpnp-vibrator-ldo.ko` (haptics), `adbd`, `fastbootd`, USB OTG fixes
+            - **Variant**: `twrp_fogos-bp2a-${{ inputs.lunch_variant }}`
+
+            > ⚠️ **Linux 6.1 ROMs ONLY!** Do **not** flash this `vendor_boot.img` on a Linux 5.4 ROM.
+            >
+            > Flash command:
+            > ```bash
+            > fastboot flash vendor_boot ${{ steps.verify.outputs.filename }}
+            > fastboot reboot recovery
+            > ```
+          files: release_out/*
